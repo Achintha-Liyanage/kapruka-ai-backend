@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/KaprukaAgent.Application/KaprukaAgent.Application.csproj" />
+    <Project Path="src/KaprukaAgent.Domain/KaprukaAgent.Domain.csproj" />
+    <Project Path="src/KaprukaAgent.Infrastructure/KaprukaAgent.Infrastructure.csproj" />
+    <Project Path="src/KaprukaAgent.WebApi/KaprukaAgent.WebApi.csproj" />
+  </Folder>
+</Solution>
