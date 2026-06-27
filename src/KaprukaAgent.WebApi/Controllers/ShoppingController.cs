@@ -7,6 +7,7 @@ using KaprukaAgent.Application.Features.Orders.Queries;
 using KaprukaAgent.Application.Features.Products.Queries;
 using MediatR;
 using Microsoft.AspNetCore.Mvc;
+using System.Net;
 
 namespace KaprukaAgent.WebApi.Controllers;
 
@@ -30,8 +31,28 @@ public class ShoppingController : ControllerBase
         {
             return BadRequest("Message cannot be empty.");
         }
-        var result = await _geminiChatService.ChatAsync(request.Message, request.History, cancellationToken);
-        return Ok(result);
+        try
+        {
+            var result = await _geminiChatService.ChatAsync(request.Message, request.History, cancellationToken);
+            return Ok(result);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                code = "ai_quota_exceeded",
+                message = "AI request limit eka danata exceed wela. Tikak passe ayeth try karanna.",
+                retryAfterSeconds = 20
+            });
+        }
+        catch (HttpRequestException)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                code = "ai_service_unavailable",
+                message = "AI service eka danata reach karanna ba. Tikak passe ayeth try karanna."
+            });
+        }
     }
 
     public record ChatRequestDto(string Message, IReadOnlyList<ChatHistoryMessageDto>? History = null);

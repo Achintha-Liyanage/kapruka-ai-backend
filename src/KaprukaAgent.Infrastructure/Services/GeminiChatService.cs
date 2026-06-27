@@ -22,6 +22,7 @@ public class GeminiChatService : IGeminiChatService
     private readonly IMediator _mediator;
     private readonly ILogger<GeminiChatService> _logger;
     private readonly string _apiKey;
+    private readonly string _model;
 
     public GeminiChatService(HttpClient httpClient, IMediator mediator, IConfiguration configuration, ILogger<GeminiChatService> logger)
     {
@@ -30,14 +31,14 @@ public class GeminiChatService : IGeminiChatService
         _logger = logger;
         
         _apiKey = configuration["Gemini:ApiKey"] ?? throw new InvalidOperationException("Gemini ApiKey is not configured in appsettings.json");
+        _model = configuration["Gemini:Model"] ?? "gemini-2.5-flash-lite";
     }
 
     public async Task<ChatResponseDto> ChatAsync(string message, IReadOnlyList<ChatHistoryMessageDto>? history = null, CancellationToken cancellationToken = default)
     {
         _logger.LogInformation("Processing Gemini chat agent request: '{Message}'", message);
 
-        // Standard Google AI Studio endpoint for Gemini 2.5 Flash (ideal for speed and function calling)
-        var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={_apiKey}";
+        var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent?key={_apiKey}";
 
         var contents = BuildConversationContents(message, history);
 
@@ -59,7 +60,10 @@ public class GeminiChatService : IGeminiChatService
             {
                 var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
                 _logger.LogError("Gemini API error: {StatusCode} - {Error}", response.StatusCode, errorBody);
-                throw new HttpRequestException($"Gemini API error: {response.StatusCode}. Details: {errorBody}");
+                throw new HttpRequestException(
+                    $"Gemini API error: {response.StatusCode}. Details: {errorBody}",
+                    null,
+                    response.StatusCode);
             }
 
             var responseJson = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken);

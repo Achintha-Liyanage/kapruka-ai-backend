@@ -8,6 +8,7 @@ Configure the Gemini API key with .NET user secrets or an environment variable:
 
 ```text
 Gemini__ApiKey=your-key
+Gemini__Model=gemini-2.5-flash-lite
 ```
 
 Then run:
