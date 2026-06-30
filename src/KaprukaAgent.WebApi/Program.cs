@@ -19,13 +19,19 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("Frontend", policy =>
     {
-        var origins = allowedOrigins.Length > 0
-            ? allowedOrigins
-            : ["http://localhost:5173", "http://127.0.0.1:5173"];
+        if (builder.Environment.IsDevelopment())
+        {
+            policy.SetIsOriginAllowed(origin =>
+            {
+                return Uri.TryCreate(origin, UriKind.Absolute, out var uri) && uri.IsLoopback;
+            });
+        }
+        else
+        {
+            policy.WithOrigins(allowedOrigins);
+        }
 
-        policy.WithOrigins(origins)
-            .AllowAnyMethod()
-            .AllowAnyHeader();
+        policy.AllowAnyMethod().AllowAnyHeader();
     });
 });
 
