@@ -1,0 +1,10 @@
+.git
+.gitignore
+.vs
+**/bin
+**/obj
+*.user
+*.log
+.env
+.env.*
+README.md
