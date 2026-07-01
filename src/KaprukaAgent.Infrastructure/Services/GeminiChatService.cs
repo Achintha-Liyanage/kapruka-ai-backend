@@ -42,18 +42,12 @@ public class GeminiChatService : IGeminiChatService
 
         var contents = BuildConversationContents(message, history);
 
-        string? lastToolCalled = null;
-        object? lastToolResult = null;
-        
-        // Multi-turn function execution loop (max 5 turns to prevent infinite loops)
-        for (int turn = 0; turn < 5; turn++)
-        {
-            var payload = BuildGeminiPayload(contents);
+            var payload = BuildGeminiPayload(contents, message);
             
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
             request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
-            _logger.LogInformation("Calling Gemini API (Turn {Turn})...", turn + 1);
+            _logger.LogInformation("Calling Gemini API...");
             using var response = await _httpClient.SendAsync(request, cancellationToken);
             
             if (!response.IsSuccessStatusCode)
@@ -71,6 +65,8 @@ public class GeminiChatService : IGeminiChatService
             {
                 throw new InvalidOperationException("Empty response from Gemini API.");
             }
+
+            LogTokenUsage(responseJson);
 
             // Extract the model candidate
             var candidate = responseJson["candidates"]?[0];
@@ -101,39 +97,14 @@ public class GeminiChatService : IGeminiChatService
 
                 // Execute the tool locally using MediatR
                 var toolExecutionResult = await ExecuteToolAsync(toolName, arguments, cancellationToken);
-                var toolResultString = toolExecutionResult.rawText;
                 var parsedResult = toolExecutionResult.parsedJson;
                 
-                lastToolCalled = toolName;
-                lastToolResult = parsedResult;
-
-                // Add function response to the history payload for the next turn
-                JsonNode responseNode;
-                try
+                return new ChatResponseDto
                 {
-                    responseNode = JsonNode.Parse(toolResultString) ?? new JsonObject();
-                }
-                catch
-                {
-                    responseNode = new JsonObject { ["content"] = toolResultString };
-                }
-
-                var functionResponsePart = new JsonObject
-                {
-                    ["role"] = "function",
-                    ["parts"] = new JsonArray
-                    {
-                        new JsonObject
-                        {
-                            ["functionResponse"] = new JsonObject
-                            {
-                                ["name"] = toolName,
-                                ["response"] = responseNode
-                            }
-                        }
-                    }
+                    Text = BuildToolReply(toolName, parsedResult),
+                    ToolCalled = toolName,
+                    ToolResult = parsedResult
                 };
-                contents.Add(functionResponsePart);
             }
             else
             {
@@ -144,13 +115,10 @@ public class GeminiChatService : IGeminiChatService
                 return new ChatResponseDto
                 {
                     Text = finalText,
-                    ToolCalled = lastToolCalled,
-                    ToolResult = lastToolResult
+                    ToolCalled = null,
+                    ToolResult = null
                 };
             }
-        }
-
-        throw new TimeoutException("Gemini Function calling loop exceeded maximum turn count.");
     }
 
     private async Task<(string rawText, object? parsedJson)> ExecuteToolAsync(string toolName, JsonObject arguments, CancellationToken cancellationToken)
@@ -315,21 +283,98 @@ public class GeminiChatService : IGeminiChatService
         return obj[name] is JsonValue value && value.TryGetValue<bool>(out var result) ? result : null;
     }
 
+    private void LogTokenUsage(JsonObject response)
+    {
+        var usage = response["usageMetadata"] as JsonObject;
+        if (usage == null) return;
+
+        _logger.LogInformation(
+            "Gemini token usage: prompt={PromptTokens}, output={OutputTokens}, total={TotalTokens}, cached={CachedTokens}",
+            usage["promptTokenCount"]?.GetValue<int>() ?? 0,
+            usage["candidatesTokenCount"]?.GetValue<int>() ?? 0,
+            usage["totalTokenCount"]?.GetValue<int>() ?? 0,
+            usage["cachedContentTokenCount"]?.GetValue<int>() ?? 0);
+    }
+
+    private static string BuildToolReply(string toolName, object? result)
+    {
+        var data = result as JsonObject;
+
+        return toolName switch
+        {
+            KaprukaTools.SearchProducts =>
+                data?["results"] is JsonArray results && results.Count > 0
+                    ? $"I found **{results.Count} matching Kapruka products**. You can open one or add it to your cart."
+                    : "I could not find a matching product this time. Try a broader keyword, category, or price range.",
+            KaprukaTools.GetProduct => "Here are the latest live details for that product.",
+            KaprukaTools.ListCategories => "Here are the available Kapruka shopping categories. Choose one to explore.",
+            KaprukaTools.ListDeliveryCities => "Here are the matching delivery locations.",
+            KaprukaTools.CheckDelivery => BuildDeliveryReply(data),
+            KaprukaTools.TrackOrder => BuildTrackOrderReply(data),
+            KaprukaTools.CreateOrder => BuildOrderReply(data),
+            _ => "Done. I checked the latest information for you."
+        };
+    }
+
+    private static string BuildDeliveryReply(JsonObject? data)
+    {
+        if (data == null) return "I checked delivery, but could not read the result clearly. Please try once more.";
+
+        var city = data["city"]?.ToString() ?? "that location";
+        var available = data["available"]?.GetValue<bool>() ?? false;
+        if (!available)
+        {
+            var reason = data["reason"]?.ToString();
+            var nextDate = data["next_available_date"]?.ToString();
+            return $"Delivery is not available to **{city}** for the selected date." +
+                   (string.IsNullOrWhiteSpace(reason) ? "" : $" {reason}") +
+                   (string.IsNullOrWhiteSpace(nextDate) ? "" : $" Next available date: **{nextDate}**.");
+        }
+
+        var rate = data["rate"]?.ToString();
+        return $"Delivery is available to **{city}**." +
+               (string.IsNullOrWhiteSpace(rate) ? "" : $" The current delivery fee is **LKR {rate}**.");
+    }
+
+    private static string BuildTrackOrderReply(JsonObject? data)
+    {
+        if (data == null) return "I could not read that order status clearly. Please check the order number and try again.";
+
+        var orderNumber = data["order_number"]?.ToString() ?? data["order_ref"]?.ToString() ?? "your order";
+        var status = data["status_display"]?.ToString() ?? data["status"]?.ToString() ?? "available";
+        return $"Order **{orderNumber}** is currently **{status}**.";
+    }
+
+    private static string BuildOrderReply(JsonObject? data)
+    {
+        if (data == null) return "I could not create the checkout link. Please review the delivery details and try again.";
+
+        var orderRef = data["order_ref"]?.ToString();
+        return string.IsNullOrWhiteSpace(orderRef)
+            ? "Your secure Kapruka checkout link is ready."
+            : $"Your checkout is ready. Order reference: **{orderRef}**.";
+    }
+
     private static JsonArray BuildConversationContents(string message, IReadOnlyList<ChatHistoryMessageDto>? history)
     {
         var contents = new JsonArray();
 
         foreach (var item in (history ?? Array.Empty<ChatHistoryMessageDto>())
                      .Where(x => !string.IsNullOrWhiteSpace(x.Text))
-                     .TakeLast(10))
+                     .TakeLast(6))
         {
             var role = item.Role.Equals("user", StringComparison.OrdinalIgnoreCase) ? "user" : "model";
+            var compactText = item.Text.Trim();
+            if (compactText.Length > 1200)
+            {
+                compactText = compactText[..1200];
+            }
             contents.Add(new JsonObject
             {
                 ["role"] = role,
                 ["parts"] = new JsonArray
                 {
-                    new JsonObject { ["text"] = item.Text.Trim() }
+                    new JsonObject { ["text"] = compactText }
                 }
             });
         }
@@ -378,7 +423,7 @@ public class GeminiChatService : IGeminiChatService
         };
     }
 
-    private JsonObject BuildGeminiPayload(JsonArray contents)
+    private JsonObject BuildGeminiPayload(JsonArray contents, string message)
     {
         var systemInstruction = new JsonObject
         {
@@ -408,7 +453,7 @@ public class GeminiChatService : IGeminiChatService
                 {
                     ["q"] = new JsonObject { ["type"] = "STRING", ["description"] = "Search query keyword (e.g. 'birthday cake', 'roses', 'gift combos'). Must be at least 3 characters." },
                     ["category"] = new JsonObject { ["type"] = "STRING", ["description"] = "Filter by category name (e.g. 'Cakes', 'Flowers'). Optional." },
-                    ["limit"] = new JsonObject { ["type"] = "INTEGER", ["description"] = "Max results (1-50, default 10). Optional." },
+                    ["limit"] = new JsonObject { ["type"] = "INTEGER", ["description"] = "Max results. Use 6 unless the user asks for more." },
                     ["currency"] = new JsonObject { ["type"] = "STRING", ["description"] = "Price currency (LKR, USD, GBP, EUR, AUD). Default LKR. Optional." },
                     ["min_price"] = new JsonObject { ["type"] = "NUMBER", ["description"] = "Minimum price filter in target currency. Optional." },
                     ["max_price"] = new JsonObject { ["type"] = "NUMBER", ["description"] = "Maximum price filter in target currency. Optional." },
@@ -562,20 +607,27 @@ public class GeminiChatService : IGeminiChatService
             }
         };
 
+        var declarations = new Dictionary<string, JsonObject>
+        {
+            [KaprukaTools.SearchProducts] = searchDeclaration,
+            [KaprukaTools.GetProduct] = getProductDeclaration,
+            [KaprukaTools.ListCategories] = listCategoriesDeclaration,
+            [KaprukaTools.ListDeliveryCities] = listCitiesDeclaration,
+            [KaprukaTools.CheckDelivery] = checkDeliveryDeclaration,
+            [KaprukaTools.CreateOrder] = createOrderDeclaration,
+            [KaprukaTools.TrackOrder] = trackOrderDeclaration
+        };
+        var selectedDeclarations = new JsonArray();
+        foreach (var toolName in SelectToolsForMessage(message))
+        {
+            selectedDeclarations.Add(declarations[toolName]);
+        }
+
         var tools = new JsonArray
         {
             new JsonObject
             {
-                ["functionDeclarations"] = new JsonArray
-                {
-                    searchDeclaration,
-                    getProductDeclaration,
-                    listCategoriesDeclaration,
-                    listCitiesDeclaration,
-                    checkDeliveryDeclaration,
-                    createOrderDeclaration,
-                    trackOrderDeclaration
-                }
+                ["functionDeclarations"] = selectedDeclarations
             }
         };
 
@@ -588,8 +640,47 @@ public class GeminiChatService : IGeminiChatService
             {
                 ["temperature"] = 0.35,
                 ["topP"] = 0.85,
-                ["maxOutputTokens"] = 900
+                ["maxOutputTokens"] = 350
             }
         };
+    }
+
+    private static IReadOnlyList<string> SelectToolsForMessage(string message)
+    {
+        var text = message.ToLowerInvariant();
+
+        if (text.Contains("track") || text.Contains("order number") || text.Contains("order status"))
+        {
+            return [KaprukaTools.TrackOrder];
+        }
+
+        if (text.Contains("checkout") || text.Contains("place order") || text.Contains("create order"))
+        {
+            return [KaprukaTools.CreateOrder, KaprukaTools.CheckDelivery];
+        }
+
+        if (text.Contains("deliver") || text.Contains("city") || text.Contains("cities") ||
+            text.Contains("location") || text.Contains("today") || text.Contains("tomorrow"))
+        {
+            return [KaprukaTools.SearchProducts, KaprukaTools.CheckDelivery, KaprukaTools.ListDeliveryCities];
+        }
+
+        if (text.Contains("categor") || text.Contains("department"))
+        {
+            return [KaprukaTools.ListCategories, KaprukaTools.SearchProducts];
+        }
+
+        if (text.Contains("product id") || text.Contains("details for"))
+        {
+            return [KaprukaTools.GetProduct, KaprukaTools.SearchProducts];
+        }
+
+        return
+        [
+            KaprukaTools.SearchProducts,
+            KaprukaTools.GetProduct,
+            KaprukaTools.ListCategories,
+            KaprukaTools.CheckDelivery
+        ];
     }
 }
