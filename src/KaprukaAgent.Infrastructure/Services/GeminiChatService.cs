@@ -176,7 +176,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json" // Force JSON format for clean structured parsing
                     );
                     rawJson = await _mediator.Send(searchQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.GetProduct:
                     var getProductQ = new GetProductByIdQuery(
@@ -185,7 +185,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(getProductQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.ListCategories:
                     var listCatsQ = new ListCategoriesQuery(
@@ -193,7 +193,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(listCatsQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.ListDeliveryCities:
                     var listCitiesQ = new ListDeliveryCitiesQuery(
@@ -202,7 +202,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(listCitiesQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.CheckDelivery:
                     var checkDeliveryQ = new CheckDeliveryQuery(
@@ -212,7 +212,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(checkDeliveryQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.CreateOrder:
                     // Extract Sender, Recipient, Delivery DTOs
@@ -244,7 +244,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(createOrderCmd, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 case KaprukaTools.TrackOrder:
                     var trackOrderQ = new TrackOrderQuery(
@@ -252,7 +252,7 @@ public class GeminiChatService : IGeminiChatService
                         ResponseFormat: "json"
                     );
                     rawJson = await _mediator.Send(trackOrderQ, cancellationToken);
-                    return (rawJson, JsonSerializer.Deserialize<object>(rawJson));
+                    return (rawJson, ParseToolResult(rawJson, toolName));
 
                 default:
                     throw new NotSupportedException($"MCP Tool {toolName} execution is not supported.");
@@ -265,6 +265,37 @@ public class GeminiChatService : IGeminiChatService
             var errStr = JsonSerializer.Serialize(errJson);
             return (errStr, errJson);
         }
+    }
+
+    private static object ParseToolResult(string rawResult, string toolName)
+    {
+        if (!string.IsNullOrWhiteSpace(rawResult))
+        {
+            try
+            {
+                return JsonNode.Parse(rawResult) ?? new JsonObject();
+            }
+            catch (JsonException)
+            {
+                // The public MCP can return a human-readable empty-result message
+                // even when JSON was requested. Keep that response useful to the UI.
+            }
+        }
+
+        if (toolName == KaprukaTools.SearchProducts)
+        {
+            return new JsonObject
+            {
+                ["results"] = new JsonArray(),
+                ["total"] = 0,
+                ["message"] = rawResult
+            };
+        }
+
+        return new JsonObject
+        {
+            ["content"] = rawResult
+        };
     }
 
     private static string? GetString(JsonObject obj, string name) => obj[name]?.ToString();
