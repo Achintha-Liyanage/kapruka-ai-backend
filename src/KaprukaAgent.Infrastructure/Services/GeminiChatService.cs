@@ -1,7 +1,9 @@
 using System.Net.Http.Json;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using KaprukaAgent.Application.DTOs;
 using KaprukaAgent.Application.Features.Categories.Queries;
 using KaprukaAgent.Application.Features.Delivery.Queries;
@@ -23,6 +25,7 @@ public class GeminiChatService : IGeminiChatService
     private readonly ILogger<GeminiChatService> _logger;
     private readonly string _apiKey;
     private readonly string _model;
+    private readonly string _fallbackModel;
 
     public GeminiChatService(HttpClient httpClient, IMediator mediator, IConfiguration configuration, ILogger<GeminiChatService> logger)
     {
@@ -32,39 +35,17 @@ public class GeminiChatService : IGeminiChatService
         
         _apiKey = configuration["Gemini:ApiKey"] ?? throw new InvalidOperationException("Gemini ApiKey is not configured in appsettings.json");
         _model = configuration["Gemini:Model"] ?? "gemini-2.5-flash-lite";
+        _fallbackModel = configuration["Gemini:FallbackModel"] ?? "gemini-2.5-flash";
     }
 
     public async Task<ChatResponseDto> ChatAsync(string message, IReadOnlyList<ChatHistoryMessageDto>? history = null, CancellationToken cancellationToken = default)
     {
         _logger.LogInformation("Processing Gemini chat agent request: '{Message}'", message);
 
-        var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent?key={_apiKey}";
-
         var contents = BuildConversationContents(message, history);
 
             var payload = BuildGeminiPayload(contents, message);
-            
-            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
-
-            _logger.LogInformation("Calling Gemini API...");
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
-            
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("Gemini API error: {StatusCode} - {Error}", response.StatusCode, errorBody);
-                throw new HttpRequestException(
-                    $"Gemini API error: {response.StatusCode}. Details: {errorBody}",
-                    null,
-                    response.StatusCode);
-            }
-
-            var responseJson = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken);
-            if (responseJson == null)
-            {
-                throw new InvalidOperationException("Empty response from Gemini API.");
-            }
+            var responseJson = await SendGeminiRequestAsync(payload, cancellationToken);
 
             LogTokenUsage(responseJson);
 
@@ -96,7 +77,7 @@ public class GeminiChatService : IGeminiChatService
                 }
 
                 // Execute the tool locally using MediatR
-                var toolExecutionResult = await ExecuteToolAsync(toolName, arguments, cancellationToken);
+                var toolExecutionResult = await ExecuteToolAsync(toolName, arguments, message, cancellationToken);
                 var parsedResult = toolExecutionResult.parsedJson;
                 
                 return new ChatResponseDto
@@ -121,7 +102,62 @@ public class GeminiChatService : IGeminiChatService
             }
     }
 
-    private async Task<(string rawText, object? parsedJson)> ExecuteToolAsync(string toolName, JsonObject arguments, CancellationToken cancellationToken)
+    private async Task<JsonObject> SendGeminiRequestAsync(JsonObject payload, CancellationToken cancellationToken)
+    {
+        var models = _fallbackModel.Equals(_model, StringComparison.OrdinalIgnoreCase)
+            ? new[] { _model }
+            : new[] { _model, _fallbackModel };
+
+        HttpStatusCode? lastStatus = null;
+        string lastError = "No response received.";
+
+        foreach (var model in models)
+        {
+            var attempts = model == _model ? 3 : 2;
+            var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={_apiKey}";
+
+            for (var attempt = 1; attempt <= attempts; attempt++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                {
+                    Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+                };
+
+                _logger.LogInformation("Calling Gemini model {Model} (attempt {Attempt}/{Attempts})...", model, attempt, attempts);
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
+                if (response.IsSuccessStatusCode)
+                {
+                    return await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken)
+                           ?? throw new InvalidOperationException("Empty response from Gemini API.");
+                }
+
+                lastStatus = response.StatusCode;
+                lastError = await response.Content.ReadAsStringAsync(cancellationToken);
+                var canRetry = response.StatusCode == HttpStatusCode.ServiceUnavailable && attempt < attempts;
+                _logger.LogWarning(
+                    "Gemini model {Model} returned {StatusCode} on attempt {Attempt}. Retry={WillRetry}",
+                    model,
+                    response.StatusCode,
+                    attempt,
+                    canRetry);
+
+                if (!canRetry) break;
+                await Task.Delay(TimeSpan.FromMilliseconds(700 * attempt), cancellationToken);
+            }
+        }
+
+        _logger.LogError("Gemini API error after retries: {StatusCode} - {Error}", lastStatus, lastError);
+        throw new HttpRequestException(
+            $"Gemini API error: {lastStatus}. Details: {lastError}",
+            null,
+            lastStatus);
+    }
+
+    private async Task<(string rawText, object? parsedJson)> ExecuteToolAsync(
+        string toolName,
+        JsonObject arguments,
+        string originalMessage,
+        CancellationToken cancellationToken)
     {
         string rawJson = "{}";
         
@@ -130,16 +166,35 @@ public class GeminiChatService : IGeminiChatService
             switch (toolName)
             {
                 case KaprukaTools.SearchProducts:
+                    var searchText = CleanSearchQuery(GetString(arguments, "q"));
+                    if (searchText.Length < 3)
+                    {
+                        searchText = BuildFallbackSearchQuery(originalMessage);
+                    }
+                    if (searchText.Length < 3)
+                    {
+                        searchText = "gifts";
+                    }
+
+                    var sort = NormalizeSearchSort(GetString(arguments, "sort"));
+                    _logger.LogInformation(
+                        "Normalized product search: q='{Query}', sort={Sort}, min={MinPrice}, max={MaxPrice}",
+                        searchText,
+                        sort,
+                        GetDouble(arguments, "min_price"),
+                        GetDouble(arguments, "max_price"));
                     var searchQ = new SearchProductsQuery(
-                        Q: GetString(arguments, "q") ?? "",
-                        Category: GetString(arguments, "category"),
-                        Limit: GetInt(arguments, "limit"),
+                        Q: searchText,
+                        // The public MCP category filter expects canonical internal values.
+                        // Model-generated labels such as "birthday" can hide valid keyword matches.
+                        Category: null,
+                        Limit: Math.Clamp(GetInt(arguments, "limit") ?? 6, 1, 12),
                         Cursor: GetString(arguments, "cursor"),
                         Currency: GetString(arguments, "currency") ?? "LKR",
                         MinPrice: GetDouble(arguments, "min_price"),
                         MaxPrice: GetDouble(arguments, "max_price"),
                         InStockOnly: GetBool(arguments, "in_stock_only"),
-                        Sort: GetString(arguments, "sort"),
+                        Sort: sort,
                         IncludeStubs: GetBool(arguments, "include_stubs"),
                         ResponseFormat: "json" // Force JSON format for clean structured parsing
                     );
@@ -281,6 +336,42 @@ public class GeminiChatService : IGeminiChatService
     private static bool? GetBool(JsonObject obj, string name)
     {
         return obj[name] is JsonValue value && value.TryGetValue<bool>(out var result) ? result : null;
+    }
+
+    private static string BuildFallbackSearchQuery(string message)
+    {
+        return CleanSearchQuery(message);
+    }
+
+    private static string CleanSearchQuery(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+
+        var query = Regex.Replace(
+            value,
+            @"\b(find|show|search|give|me|for|popular|kapruka|products?|items?|under|below|less|than|lkr|rs)\b|\d[\d,]*",
+            " ",
+            RegexOptions.IgnoreCase);
+        query = Regex.Replace(query, @"\s+", " ").Trim();
+        return query;
+    }
+
+    private static string? NormalizeSearchSort(string? sort)
+    {
+        if (string.IsNullOrWhiteSpace(sort)) return "relevance";
+
+        return sort.Trim().ToLowerInvariant() switch
+        {
+            "popular" => "bestseller",
+            "best_seller" => "bestseller",
+            "bestsellers" => "bestseller",
+            "bestseller" => "bestseller",
+            "newest" => "newest",
+            "price_asc" => "price_asc",
+            "price_desc" => "price_desc",
+            "relevance" => "relevance",
+            _ => "relevance"
+        };
     }
 
     private void LogTokenUsage(JsonObject response)
